@@ -1,0 +1,255 @@
+---
+title: "Exploratory data analysis: PSPS and eDME"
+author: "Maddie Taylor"
+date: "November 10, 2025"
+output: pdf_document
+---
+```{r}
+# Load libraries
+library(tidyverse)
+library(lubridate)
+```
+
+```{r}
+# Load cleaned data
+data <- read_csv("california_complete_all_data.csv")
+
+# Add indicator for whether ZCTA-year had PSPS events
+data <- data %>%
+  mutate(had_psps_event = !is.na(psps_event_id))
+
+# For event-level analyses (keeps all PSPS events, multiple rows per ZCTA-year)
+psps_events <- data %>%
+  filter(had_psps_event)
+
+# For ZCTA-year analyses (one row per ZCTA-year, even if multiple events)
+zcta_year <- data %>%
+  distinct(zcta, year, .keep_all = TRUE)
+```
+
+```{r}
+# Overall summary statistics
+print(paste("Total PSPS events:", n_distinct(psps_events$psps_event_id)))
+print(paste("Total ZCTAs affected:", n_distinct(psps_events$zcta)))
+print(paste("Years:", paste(sort(unique(psps_events$year)), collapse = ", ")))
+
+# eDME density statistics
+dme_stats <- zcta_year %>%
+  summarize(
+    mean = mean(dme_users, na.rm = TRUE),
+    median = median(dme_users, na.rm = TRUE),
+    sd = sd(dme_users, na.rm = TRUE),
+    min = min(dme_users, na.rm = TRUE),
+    max = max(dme_users, na.rm = TRUE)
+  )
+print(dme_stats)
+
+# PSPS impact statistics
+psps_stats <- psps_events %>%
+  summarize(
+    mean_duration_days = mean(duration_days, na.rm = TRUE),
+    median_duration_days = median(duration_days, na.rm = TRUE),
+    mean_customers_impacted = mean(total_customers_impacted, na.rm = TRUE),
+    mean_medical_baseline_pct = mean(pct_medical_baseline, na.rm = TRUE)
+  )
+print(psps_stats)
+
+# Summary by year
+yearly_summary <- psps_events %>%
+  group_by(year) %>%
+  summarize(
+    n_events = n_distinct(psps_event_id),
+    total_customers_affected = sum(total_customers_impacted, na.rm = TRUE),
+    avg_duration_days = mean(duration_days, na.rm = TRUE),
+    avg_dme_users = mean(dme_users, na.rm = TRUE)
+  )
+print(yearly_summary)
+
+# Compare PSPS impacted vs non-PSPS impacted
+comparison_psps_vs_no_psps <- zcta_year %>%
+  group_by(had_psps_event) %>%
+  summarize(
+    n_zcta_years = n(),
+    mean_dme_users = mean(dme_users, na.rm = TRUE),
+    median_dme_users = median(dme_users, na.rm = TRUE),
+    mean_dme_density = mean(dme_density_pct, na.rm = TRUE)
+  ) %>%
+  mutate(group = ifelse(had_psps_event, "PSPS-affected", "No PSPS"))
+
+print(comparison_psps_vs_no_psps)
+```
+
+```{r}
+# Plot 1: Distribution of eDME density over time
+p1 <- ggplot(zcta_year, aes(x = dme_users)) +
+  geom_histogram(fill = "steelblue", alpha = 0.6) +
+  facet_wrap(~year, ncol = 3) +  
+  xlim(0, 500) + 
+  labs(
+    title = "Distribution of eDME Users Over Time",
+    subtitle = "California ZCTAs, 2017-2022 (limited to 0-500)",
+    x = "Number of eDME users",
+    y = "Number of ZCTAs"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    strip.text = element_text(size = 11, face = "bold")  
+  )
+
+p1
+
+ggsave("01_dme_users_distribution.png", p1, width = 10, height = 6)
+
+# Plot 2: Number of PSPS events by year
+p2 <- yearly_summary %>%
+  ggplot(aes(x = year, y = n_events)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = n_events), vjust = -0.5, size = 4) +
+  labs(
+    title = "Number of PSPS Events by Year",
+    x = "Year",
+    y = "Number of Events"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+
+p2
+
+ggsave("02_psps_events_by_year.png", p2, width = 10, height = 6)
+
+# Plot 3: Total customers affected by year
+p3 <- yearly_summary %>%
+  ggplot(aes(x = year, y = total_customers_affected)) +
+  geom_col(fill = "coral") +
+  geom_text(aes(label = scales::comma(total_customers_affected)), 
+            vjust = -0.5, size = 3.5) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Total Customers Affected by PSPS Events",
+    x = "Year",
+    y = "Number of Customers"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+
+p3
+
+ggsave("03_customers_affected_by_year.png", p3, width = 10, height = 6)
+
+# Plot 4: Scatter plot - eDME users vs medical baseline customers
+cor_test <- cor.test(psps_events$dme_users,
+                     psps_events$medical_baseline_customers_impacted)
+
+p4 <- ggplot(psps_events, aes(x = dme_users, y = medical_baseline_customers_impacted)) +
+  geom_point(alpha = 0.3, color = "darkblue") +
+  geom_smooth(method = "lm", color = "red", se = TRUE) +
+  labs(
+    title = "Relationship Between eDME users and Medical Baseline Customers",
+    subtitle = paste0("Correlation: ", round(cor_test$estimate, 3)),
+    x = "Number of eDME users in ZCTA",
+    y = "Medical Baseline Customers impacted"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+
+p4
+
+ggsave("04_dme_vs_medical_baseline_counts.png", p4, width = 10, height = 6)
+
+# Plot 5: Box plot - Duration by year
+p5 <- psps_events %>%
+  filter(year >= 2017, duration_days < 20) %>%
+  ggplot(aes(x = as.factor(year), y = duration_days)) +
+  geom_boxplot(fill = "lightblue", outlier.alpha = 0.3) +
+  labs(
+    title = "PSPS Event Duration by Year (excluding 2 events > 30 days)",
+    x = "Year",
+    y = "Duration (days)"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+
+p5
+
+ggsave("05_duration_by_year.png", p5, width = 10, height = 6)
+
+# Plot 6: Average eDME users over time
+p6 <- zcta_year %>%
+  group_by(year) %>%
+  summarize(total_dme_users = sum(dme_users, na.rm = TRUE)) %>%
+  ggplot(aes(x = year, y = total_dme_users)) +
+  geom_line(color = "darkred", size = 1.2) +
+  geom_point(color = "darkred", size = 3) +
+  labs(
+    title = "Total eDME Users Over Time",
+    x = "Year",
+    y = "Total number of eDME users"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+
+p6
+
+ggsave("06_total_dme_users_over_time.png", p6, width = 10, height = 6)
+
+# Plot 7: Medical baseline customers over time
+p7 <- psps_events %>%
+  group_by(year) %>%
+  summarize(
+    avg_pct_medical = mean(pct_medical_baseline, na.rm = TRUE),
+    total_medical = sum(medical_baseline_customers_impacted, na.rm = TRUE)
+  ) %>%
+  ggplot(aes(x = year, y = total_medical)) +
+  geom_col(fill = "purple") +
+  geom_text(aes(label = scales::comma(total_medical)), 
+            vjust = -0.5, size = 3.5) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Medical Baseline Customers Affected by PSPS Events",
+    x = "Year",
+    y = "Total Medical Baseline Customers"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+
+p7
+
+ggsave("07_medical_baseline_by_year.png", p7, width = 10, height = 6)
+
+# Plot 8: eDME vs medical baseline comparison
+comparison <- tibble(
+  category = c("eDME Users", "Medical Baseline Customers"),
+  total = c(
+    sum(zcta_year$dme_users, na.rm = TRUE),  # Total eDME users across all ZCTA-years
+    sum(psps_events$medical_baseline_customers_impacted, na.rm = TRUE)  # Total affected by PSPS
+  )
+)
+
+print(comparison)
+
+p8 <- ggplot(comparison, aes(x = category, y = total, fill = category)) +
+  geom_col() +
+  geom_text(aes(label = scales::comma(total)), vjust = -0.5, size = 5) +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c("eDME Users" = "steelblue", 
+                                "Medical Baseline Customers" = "coral")) +
+  labs(
+    title = "Total eDME Users vs Medical Baseline Customers Affected by PSPS",
+    subtitle = "California, 2017-2022",
+    x = "",
+    y = "Number of People"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    legend.position = "none"
+  )
+
+p8
+
+ggsave("08_edme_vs_medical_baseline_totals.png", p8, width = 10, height = 6)
+```
+
+```
+

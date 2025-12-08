@@ -1,0 +1,157 @@
+---
+title: "Data cleaning: PSPS and eDME"
+author: "Maddie Taylor"
+date: "November 10, 2025"
+output: pdf_document
+---
+
+```{r}
+# Load libraries
+library(arrow)
+library(tidyverse)
+library(lubridate)
+library(readxl)
+```
+
+```{r}
+# Read in and clean zip code to zcta crosswalk file
+crosswalk <- read_excel("ZIP Code to ZCTA Crosswalk.xlsx")
+
+crosswalk <- crosswalk %>%
+  filter(STATE == "CA") %>%
+  mutate(
+    zip_code = str_pad(ZIP_CODE, 5, pad = "0"),
+    zcta = str_pad(zcta, 5, pad = "0")
+  ) %>%
+  filter(!is.na(zcta)) %>%
+  select(zip_code, zcta)
+
+print(nrow(crosswalk))
+```
+
+```{r}
+# Read in and clean emPOWER data, 2016-2022
+
+all_empower_data <- tibble()
+
+for (year_num in 2016:2022) {
+  
+  filename <- paste0(year_num, "_HHSemPOWERMapHistoricalDataset.xlsx")
+  
+  # Read the Excel file
+  empower_raw <- read_excel(filename, sheet = "Zip Code")
+  
+  # Filter to California
+  empower_ca <- empower_raw %>%
+    filter(State_FIPS_Code %in% c(6, "6", "06")) %>%
+    mutate(
+      zip_code = str_pad(Zip_Code, 5, pad = "0")
+    )
+  
+  # Select columns with the year AND "Medicare" or "Benes"
+  bene_cols <- grep(paste0(year_num, ".*Medicare|", year_num, ".*Benes"), 
+                    names(empower_ca), 
+                    value = TRUE, 
+                    ignore.case = TRUE)
+  
+  # Look for columns with the year AND "DME"
+  dme_cols <- grep(paste0(year_num, ".*DME"), 
+                   names(empower_ca), 
+                   value = TRUE, 
+                   ignore.case = TRUE)
+  
+  print(length(bene_cols))
+  print(bene_cols)
+  print(length(dme_cols))
+  print(dme_cols)
+  
+  # Calculate annual averages using rowMeans
+  empower_year <- empower_ca %>%
+    mutate(
+      medicare_beneficiaries = rowMeans(select(., all_of(bene_cols)), na.rm = TRUE),
+      dme_users = rowMeans(select(., all_of(dme_cols)), na.rm = TRUE),
+      year = year_num,
+      dme_density_pct = ((dme_users / medicare_beneficiaries) * 100)) %>%
+      replace_na(list(dme_density_pct = 0)) %>%
+    select(zip_code, medicare_beneficiaries, dme_users, year, dme_density_pct)
+  
+  # Add to combined dataset
+  all_empower_data <- bind_rows(all_empower_data, empower_year)
+}
+```
+
+```{r}
+# Use crosswalk to convert zip codes to zctas
+dim(all_empower_data)
+
+empower_with_zcta <- all_empower_data %>%
+  left_join(crosswalk, by = "zip_code") %>%
+  filter(!is.na(zcta))
+
+dim(empower_with_zcta)
+
+empower_by_zcta <- empower_with_zcta %>%
+  group_by(zcta, year) %>%
+  summarize(
+    medicare_beneficiaries = sum(medicare_beneficiaries),
+    dme_users = sum(dme_users),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    dme_density_pct = (dme_users / medicare_beneficiaries) * 100
+  )
+```
+
+```{r}
+# Read in and clean psps data
+psps <- read_parquet("/Users/maddietaylor/Documents/Repos/psps-edme/ca_zcta_psps_eDME-customers_impacted.parquet")
+
+psps <- psps %>%
+  mutate(
+    year = year(outage_start),
+    duration_days = as.numeric(duration, units = "days"),
+    duration_hours = as.numeric(duration, units = "hours"),
+    pct_medical_baseline = (medical_baseline_customers_impacted / 
+                           total_customers_impacted) * 100,
+    customer_hours = total_customers_impacted * duration_hours,
+    medical_customer_hours = medical_baseline_customers_impacted * duration_hours
+  )
+```
+
+```{r}
+# Create backbone of all ZCTA's
+
+all_zctas <- unique(empower_by_zcta$zcta)
+all_years <- 2016:2022
+
+# Create ZCTA-year backbone
+zcta_year_backbone <- expand_grid(
+  zcta = all_zctas,
+  year = all_years
+)
+
+# Add emPOWER data to backbone
+zcta_year_with_empower <- zcta_year_backbone %>%
+  left_join(empower_by_zcta, by = c("zcta", "year"))
+
+# Left join PSPS to the backbone
+california_complete <- zcta_year_with_empower %>%
+  left_join(psps, by = c("zcta", "year"))
+
+# For ZCTAs with no PSPS events, replace NAs with 0s
+california_complete <- california_complete %>%
+  mutate(
+    total_customers_impacted = replace_na(total_customers_impacted, 0),
+    medical_baseline_customers_impacted = replace_na(medical_baseline_customers_impacted, 0),
+    duration_days = replace_na(duration_days, 0),
+    duration_hours = replace_na(duration_hours, 0),
+    pct_medical_baseline = replace_na(pct_medical_baseline, 0),
+    customer_hours = replace_na(customer_hours, 0),
+    medical_customer_hours = replace_na(medical_customer_hours, 0),
+  )
+
+# Save complete dataset
+write_csv(california_complete, "california_complete_all_data.csv")
+```
+```
+

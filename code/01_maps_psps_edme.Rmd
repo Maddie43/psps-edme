@@ -1,0 +1,441 @@
+---
+title: "Maps for PSPS and eDME"
+author: "Maddie Taylor"
+date: "December 1, 2025"
+output: pdf_document
+---
+
+```{r}
+# Load libraries
+library(tidyverse)
+library(sf)
+library(tigris)
+library(viridis)
+library(patchwork)
+```
+
+```{r}
+# Cache tigris
+options(tigris_use_cache = TRUE)  # Cache shapefiles for faster loading
+
+# Load data
+data <- read_csv("california_complete_all_data.csv")
+
+# Create indicator for PSPS exposure
+data <- data %>%
+  mutate(had_psps_event = !is.na(psps_event_id))
+
+# Download US ZCTA shapefile from Census
+us_zctas <- zctas(year = 2020, cb = TRUE)
+
+# Get California boundaries
+ca_boundary <- states(year = 2020, cb = TRUE) %>%
+     filter(NAME == "California")
+
+# Filter to California ZCTAs
+ca_zctas <- us_zctas %>%
+     st_filter(ca_boundary, .predicate = st_intersects)
+
+# Remove entire US file
+rm(us_zctas, ca_boundary)
+```
+
+```{r}
+# Prepare data for mapping
+zcta_summary <- data %>%
+  group_by(zcta) %>%
+  summarize(
+    # eDME users (emPOWER data) - average across years
+    mean_dme_users = mean(dme_users, na.rm = TRUE),
+    total_dme_users = sum(dme_users, na.rm = TRUE),
+    
+    # Medical baseline customers - total affected by PSPS
+    mb_affected = sum(medical_baseline_customers_impacted, 
+                                         na.rm = TRUE),
+    
+    # PSPS exposure metrics
+    num_psps_events = sum(had_psps_event, na.rm = TRUE),
+    ever_had_psps = any(had_psps_event),
+    total_customers_affected = sum(total_customers_impacted, na.rm = TRUE),
+    
+    .groups = "drop"
+  ) %>%
+  # Convert ZCTA to character for joining
+  mutate(ZCTA5CE20 = as.character(zcta))
+
+# Join spatial data with our summary data
+ca_map_data <- ca_zctas %>%
+  left_join(zcta_summary, by = "ZCTA5CE20")
+```
+
+```{r}
+# Create map theme
+map_theme <- theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 10, hjust = 0.5),
+    axis.text = element_blank(),
+    axis.title = element_blank(),
+    panel.grid = element_blank(),
+    legend.position = "right",
+    legend.title = element_text(size = 10, face = "bold"),
+    legend.text = element_text(size = 9)
+  )
+```
+
+```{r}
+# Create map 1: eDME users
+map1 <- ca_map_data %>%
+  # Create categorical bins for eDME users - simplified to 4 bins
+  mutate(
+    edme_category = case_when(
+      mean_dme_users == 0 ~ "No eDME users",
+      mean_dme_users > 0 & mean_dme_users <= 75 ~ "1-75",
+      mean_dme_users > 75 & mean_dme_users <= 200 ~ "76-200",
+      mean_dme_users > 200 & mean_dme_users <= 400 ~ "201-400",
+      mean_dme_users > 400 ~ "401+",
+      TRUE ~ "No eDME users"
+    ) %>%
+      factor(levels = c("No eDME users", "1-75", "76-200", "201-400", "401+"))
+  ) %>%
+  ggplot() +
+  # Background layer
+  geom_sf(fill = "grey95", color = "white", size = 0.1) +
+  # Only ZCTAs with eDME users
+  geom_sf(data = . %>% filter(mean_dme_users > 0),
+          aes(fill = edme_category), color = NA) +
+  scale_fill_manual(
+    name = "Average eDME\nUsers per Year",
+    values = c(
+      "1-75" = "#cbc9e2",      # Light purple (below median)
+      "76-200" = "#9e9ac8",    # Medium purple (BIG jump)
+      "201-400" = "#6a51a3",   # Dark purple (BIG jump)
+      "401+" = "#3f007d"       # Very dark purple (maximum contrast)
+    ),
+    drop = FALSE,
+    na.translate = FALSE
+  ) +
+  labs(
+    title = "Electricity-Dependent Medicare Beneficiaries",
+    subtitle = "California ZCTAs, 2017-2022 Average"
+  ) +
+  map_theme
+
+map1
+```
+```{r}
+# Create map 2: medical baseline users
+map2 <- ca_map_data %>%
+  # Create categorical bins (map was unclear without them)
+  mutate(
+    medical_baseline_category = case_when(
+      mb_affected == 0 ~ "No impact",
+      mb_affected < 50 ~ "1-49",
+      mb_affected < 100 ~ "50-99",
+      mb_affected < 250 ~ "100-249",
+      mb_affected < 500 ~ "250-499",
+      mb_affected < 1000 ~ "500-999",
+      mb_affected >= 1000 ~ "1,000+",
+      TRUE ~ "No impact"
+    ) %>%
+      factor(levels = c("No impact", "1-49", "50-99", "100-249", "250-499", "500-999", "1,000+"))
+  ) %>%
+  ggplot() +
+  # Background layer
+  geom_sf(fill = "grey95", color = "white", size = 0.1) +
+  # Areas with medical baseline impact
+  geom_sf(data = . %>% filter(mb_affected > 0),
+          aes(fill = medical_baseline_category), color = NA) +
+  scale_fill_manual(
+    name = "Medical Baseline\nCustomers\nAffected",
+    values = c(
+      "1-49" = "#fee5d9",
+      "50-99" = "#fcbba1", 
+      "100-249" = "#fc9272",
+      "250-499" = "#fb6a4a",
+      "500-999" = "#de2d26",
+      "1,000+" = "#a50f15"
+    ),
+    drop = FALSE,
+    na.translate = FALSE
+  ) +
+  labs(
+    title = "Medical Baseline Customers Affected by PSPS Events",
+    subtitle = "California ZCTAs, 2017-2022 Total"
+  ) +
+  map_theme
+
+map2
+```
+```{r}
+# Find PSPS event distribution to determine binning strategy
+psps_distribution <- ca_map_data %>%
+  st_drop_geometry() %>%
+  filter(num_psps_events > 0) %>%
+  count(num_psps_events) %>%
+  arrange(num_psps_events)
+
+print(psps_distribution)
+
+# Create map 3: PSPS events
+map3 <- ca_map_data %>%
+  # Create categorical bins for PSPS events based on distribution (max=16, median=4)
+  mutate(
+    psps_category = case_when(
+      num_psps_events == 0 ~ "No PSPS",
+      num_psps_events == 1 ~ "1 event",
+      num_psps_events >= 2 & num_psps_events <= 4 ~ "2-4 events",
+      num_psps_events >= 5 & num_psps_events <= 7 ~ "5-7 events",
+      num_psps_events >= 8 & num_psps_events <= 10 ~ "8-10 events",
+      num_psps_events >= 11 ~ "11+ events",
+      TRUE ~ "No PSPS"
+    ) %>%
+      factor(levels = c("No PSPS", "1 event", "2-4 events", "5-7 events", 
+                       "8-10 events", "11+ events"))
+  ) %>%
+  ggplot() +
+  # Background layer
+  geom_sf(fill = "grey95", color = "white", size = 0.1) +
+  # Only ZCTAs with PSPS events
+  geom_sf(data = . %>% filter(num_psps_events > 0),
+          aes(fill = psps_category), color = NA) +
+  scale_fill_manual(
+    name = "Number of\nPSPS Events",
+    values = c(
+      "1 event" = "#c6dbef",
+      "2-4 events" = "#6baed6",
+      "5-7 events" = "#3182bd",
+      "8-10 events" = "#08519c",
+      "11+ events" = "#002366"
+    ),
+    drop = FALSE,
+    na.translate = FALSE
+  ) +
+  labs(
+    title = "Public Safety Power Shutoff Event Frequency",
+    subtitle = "California ZCTAs, 2017-2022"
+  ) +
+  map_theme
+
+map3
+```
+```{r}
+# Create categories for intersection analysis
+ca_map_data_categorical <- ca_map_data %>%
+  mutate(
+    psps_edme_category = case_when(
+      ever_had_psps & mean_dme_users >= 150 ~ "High eDME + PSPS",
+      ever_had_psps & mean_dme_users < 150 ~ "Low eDME + PSPS",
+      !ever_had_psps & mean_dme_users >= 150 ~ "High eDME, No PSPS",
+      !ever_had_psps & mean_dme_users < 150 ~ "Low eDME, No PSPS",
+      TRUE ~ "No Data"
+    )
+  )
+
+# Create map 4: PSPS + eDME
+map4 <- ggplot(ca_map_data_categorical) +
+  geom_sf(aes(fill = psps_edme_category), color = NA) +
+  scale_fill_manual(
+    name = "PSPS Exposure &\neDME User Density",
+    values = c(
+      "High eDME + PSPS" = "#d7191c",      # Red: highest risk
+      "Low eDME + PSPS" = "#fdae61",       # Orange: moderate risk
+      "High eDME, No PSPS" = "#abd9e9",    # Light blue: vulnerable but no exposure
+      "Low eDME, No PSPS" = "#ffffbf",     # Yellow: low vulnerability, no exposure
+      "No Data" = "grey90"
+    ),
+    na.value = "grey90"
+  ) +
+  labs(
+    title = "Intersection of PSPS Exposure and eDME User Density",
+    subtitle = "California ZCTAs, 2017-2022"
+  ) +
+  map_theme
+
+map4
+```
+```{r}
+# Create a bivariate category comparing the two populations
+edme_mb <- ca_map_data %>%
+  mutate(
+    edme_binary = case_when(
+      mean_dme_users >= 150 ~ "High eDME",
+      mean_dme_users > 0 ~ "Low eDME",
+      TRUE ~ "No Data"
+    ),
+    medbase_binary = case_when(
+      mb_affected >= 250 ~ "High Medical Baseline",
+      mb_affected > 0 ~ "Low Medical Baseline",
+      TRUE ~ "No Medical Baseline"
+    ),
+    # Combine into 4 clear categories
+    overlap_category = case_when(
+      edme_binary == "High eDME" & medbase_binary == "High Medical Baseline" ~ 
+        "High eDME + High Medical Baseline",
+      edme_binary == "High eDME" & medbase_binary == "Low Medical Baseline" ~ 
+        "High eDME + Low Medical Baseline",
+      edme_binary == "Low eDME" & medbase_binary == "High Medical Baseline" ~ 
+        "Low eDME + High Medical Baseline",
+      edme_binary == "Low eDME" & medbase_binary == "Low Medical Baseline" ~ 
+        "Low eDME + Low Medical Baseline",
+      TRUE ~ "Insufficient Data"
+    ) %>%
+      factor(levels = c("High eDME + High Medical Baseline",
+                       "High eDME + Low Medical Baseline",
+                       "Low eDME + High Medical Baseline",
+                       "Low eDME + Low Medical Baseline",
+                       "Insufficient Data"))
+  )
+
+# Create map 5
+map5 <- ggplot(ca_map_data) +
+  # Background layer
+  geom_sf(fill = "grey95", color = "white", size = 0.1) +
+  # Only areas with data
+  geom_sf(data = edme_mb %>% filter(overlap_category != "Insufficient Data"),
+          aes(fill = overlap_category), color = NA) +
+  scale_fill_manual(
+    name = "Vulnerable\nPopulation\nOverlap",
+    values = c(
+      "High eDME + High Medical Baseline" = "#7a0177",     # Dark purple - highest concern
+      "High eDME + Low Medical Baseline" = "#c51b8a",      # Medium-dark pink
+      "Low eDME + High Medical Baseline" = "#fa9fb5",      # Light pink
+      "Low eDME + Low Medical Baseline" = "#fde0dd"        # Very light pink
+    ),
+    na.translate = FALSE
+  ) +
+  labs(
+    title = "Overlap of eDME Users and Medical Baseline Customer Impact",
+    subtitle = "California ZCTAs, 2017-2022"
+  ) +
+  map_theme +
+  theme(legend.key.size = unit(0.6, "cm"))
+
+map5
+```
+```{r}
+# Calculate customer-hours by ZCTA and year
+
+customer_hours_data <- data %>%
+  filter(!is.na(psps_event_id)) %>%  # Only PSPS events
+  mutate(
+    # Calculate duration in hours for eDME calculation
+    duration_hours = as.numeric(difftime(outage_end, outage_start, units = "hours")),
+    # eDME customer-hours (assuming all eDME users affected)
+    edme_customer_hours = dme_users * duration_hours
+  ) %>%
+  group_by(zcta, year) %>%
+  summarize(
+    # Use existing medical_customer_hours variable
+    total_mb_customer_hours = sum(medical_customer_hours, na.rm = TRUE),
+    # Calculate eDME customer-hours
+    total_edme_customer_hours = sum(edme_customer_hours, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(ZCTA5CE20 = as.character(zcta))
+
+# Join to spatial data
+ca_map_customer_hours <- ca_zctas %>%
+  left_join(customer_hours_data, by = "ZCTA5CE20")
+```
+```{r}
+# Get California boundary for outline
+ca_outline <- states(year = 2020, cb = TRUE) %>%
+  filter(NAME == "California")
+
+# Create map 6
+map6 <- ca_map_customer_hours %>%
+  filter(!is.na(year)) %>%
+  mutate(
+    edme_ch_category = case_when(
+      total_edme_customer_hours == 0 | is.na(total_edme_customer_hours) ~ "No impact",
+      total_edme_customer_hours <= 5000 ~ "1-5,000",
+      total_edme_customer_hours <= 15000 ~ "5,001-15,000",
+      total_edme_customer_hours <= 50000 ~ "15,001-50,000",
+      total_edme_customer_hours > 50000 ~ "50,000+",
+      TRUE ~ "No impact"
+    ) %>%
+      factor(levels = c("No impact", "1-5,000", "5,001-15,000", 
+                       "15,001-50,000", "50,000+"))
+  ) %>%
+  ggplot() +
+  geom_sf(fill = "grey95", color = "white", size = 0.1) +
+  geom_sf(data = ca_outline, fill = NA, color = "grey40", size = 0.3) +
+  geom_sf(data = . %>% filter(total_edme_customer_hours > 0),
+          aes(fill = edme_ch_category), color = NA) +
+  scale_fill_manual(
+    name = "eDME Users\nCustomer-Hours\nOut Due to PSPS",
+    values = c(
+      "1-5,000" = "#cbc9e2",
+      "5,001-15,000" = "#9e9ac8",
+      "15,001-50,000" = "#6a51a3",
+      "50,000+" = "#3f007d"
+    ),
+    drop = FALSE,
+    na.translate = FALSE
+  ) +
+  coord_sf(expand = FALSE) +  # THIS IS THE KEY - removes whitespace around California
+  facet_wrap(~year, ncol = 3) +
+  labs(
+    title = "eDME Customer-Hours Out Due to PSPS Events",
+    subtitle = "California ZCTAs by Year"
+  ) +
+  map_theme +
+  theme(
+    strip.text = element_text(size = 11, face = "bold"),
+    legend.position = "right",
+    panel.spacing = unit(0.1, "lines"),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+map6
+```
+```{r}
+# Create map 7
+map7 <- ca_map_customer_hours %>%
+  filter(!is.na(year)) %>%
+  mutate(
+    mb_ch_category = case_when(
+      total_mb_customer_hours == 0 | is.na(total_mb_customer_hours) ~ "No impact",
+      total_mb_customer_hours <= 2000 ~ "1-2,000",
+      total_mb_customer_hours <= 10000 ~ "2,001-10,000",
+      total_mb_customer_hours <= 30000 ~ "10,001-30,000",
+      total_mb_customer_hours > 30000 ~ "30,000+",
+      TRUE ~ "No impact"
+    ) %>%
+      factor(levels = c("No impact", "1-2,000", "2,001-10,000", 
+                       "10,001-30,000", "30,000+"))
+  ) %>%
+  ggplot() +
+  geom_sf(fill = "grey95", color = "white", size = 0.1) +
+  geom_sf(data = ca_outline, fill = NA, color = "grey40", size = 0.3) +
+  geom_sf(data = . %>% filter(total_mb_customer_hours > 0),
+          aes(fill = mb_ch_category), color = NA) +
+  scale_fill_manual(
+    name = "Medical Baseline\nCustomer-Hours\nOut Due to PSPS",
+    values = c(
+      "1-2,000" = "#fee5d9",
+      "2,001-10,000" = "#fcbba1",
+      "10,001-30,000" = "#fc9272",
+      "30,000+" = "#a50f15"
+    ),
+    drop = FALSE,
+    na.translate = FALSE
+  ) +
+  coord_sf(expand = FALSE) +  # THIS IS THE KEY - removes whitespace around California
+  facet_wrap(~year, ncol = 3) +
+  labs(
+    title = "Medical Baseline Customer-Hours Out Due to PSPS Events",
+    subtitle = "California ZCTAs by Year"
+  ) +
+  map_theme +
+  theme(
+    strip.text = element_text(size = 11, face = "bold"),
+    legend.position = "right",
+    panel.spacing = unit(0.1, "lines"),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+map7
+```
+
